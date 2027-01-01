@@ -480,6 +480,253 @@ void main() {
       expect(result, expectedOutput);
     });
 
+    group('execution mode', () {
+      const perSubscription = DoStreamExecution.perSubscription;
+
+      test('explicit shared preserves no replay for a late listener', () async {
+        final subject = BehaviorSubject<int>.seeded(1, sync: true);
+        final effects = <int>[];
+        final aValues = <int>[];
+        final bValues = <int>[];
+        final stream = subject.doOnData(
+          effects.add,
+          execution: DoStreamExecution.shared,
+        );
+        expect(stream.isBroadcast, isTrue);
+
+        final a = stream.listen(aValues.add);
+        await pumpEventQueue();
+        final b = stream.listen(bValues.add);
+        await pumpEventQueue();
+
+        expect(aValues, [1]);
+        expect(bValues, isEmpty);
+        expect(effects, [1]);
+
+        subject.add(2);
+        await pumpEventQueue();
+        expect(aValues, [1, 2]);
+        expect(bValues, [2]);
+        expect(effects, [1, 2]);
+
+        await a.cancel();
+        await b.cancel();
+        await subject.close();
+      });
+
+      test(
+        'per-subscription doOnData preserves BehaviorSubject replay',
+        () async {
+          final subject = BehaviorSubject<int>.seeded(1, sync: true);
+          final effects = <int>[];
+          final aValues = <int>[];
+          final bValues = <int>[];
+          final stream = subject.doOnData(
+            effects.add,
+            execution: perSubscription,
+          );
+          expect(stream.isBroadcast, isTrue);
+
+          final a = stream.listen(aValues.add);
+          await pumpEventQueue();
+          final b = stream.listen(bValues.add);
+          await pumpEventQueue();
+          expect(aValues, [1]);
+          expect(bValues, [1]);
+          expect(effects, [1, 1]);
+
+          subject.add(2);
+          await pumpEventQueue();
+          expect(aValues, [1, 2]);
+          expect(bValues, [1, 2]);
+          expect(effects, [1, 1, 2, 2]);
+
+          await a.cancel();
+          subject.add(3);
+          await pumpEventQueue();
+          expect(aValues, [1, 2]);
+          expect(bValues, [1, 2, 3]);
+          expect(effects, [1, 1, 2, 2, 3]);
+
+          await b.cancel();
+          expect(await stream.first, 3);
+          expect(effects, [1, 1, 2, 2, 3, 3]);
+          await subject.close();
+        },
+      );
+
+      test(
+        'per-subscription doOnEach preserves ReplaySubject history',
+        () async {
+          final subject = ReplaySubject<int>(sync: true)
+            ..add(1)
+            ..add(2);
+          final effects = <StreamNotification<int>>[];
+          final stream = subject.doOnEach(
+            effects.add,
+            execution: perSubscription,
+          );
+          final aValues = <int>[];
+          final bValues = <int>[];
+          final a = stream.listen(aValues.add);
+          await pumpEventQueue();
+          final b = stream.listen(bValues.add);
+          await pumpEventQueue();
+          expect(aValues, [1, 2]);
+          expect(bValues, [1, 2]);
+          expect(effects, [
+            StreamNotification.data(1),
+            StreamNotification.data(2),
+            StreamNotification.data(1),
+            StreamNotification.data(2),
+          ]);
+
+          await a.cancel();
+          await b.cancel();
+          await subject.close();
+        },
+      );
+
+      test(
+        'per-subscription doOnListen and doOnCancel follow each listener',
+        () async {
+          final controller = StreamController<int>.broadcast(sync: true);
+          var listens = 0;
+          var cancels = 0;
+          final stream = controller.stream
+              .doOnListen(() => listens++, execution: perSubscription)
+              .doOnCancel(() => cancels++, execution: perSubscription);
+          final a = stream.listen(null);
+          final b = stream.listen(null);
+          expect(listens, 2);
+          await a.cancel();
+          expect(cancels, 1);
+          await b.cancel();
+          expect(cancels, 2);
+          final c = stream.listen(null);
+          expect(listens, 3);
+          await c.cancel();
+          expect(cancels, 3);
+          await controller.close();
+        },
+      );
+
+      test(
+        'per-subscription doOnError and doOnDone run for each listener',
+        () async {
+          final controller = StreamController<int>.broadcast(sync: true);
+          var errors = 0;
+          var dones = 0;
+          final exception = StateError('test');
+          final stream = controller.stream.doOnError((e, s) {
+            expect(e, same(exception));
+            errors++;
+          }, execution: perSubscription).doOnDone(() => dones++,
+              execution: perSubscription);
+          final a = expectLater(
+            stream,
+            emitsInOrder([emitsError(exception), emitsDone]),
+          );
+          final b = expectLater(
+            stream,
+            emitsInOrder([emitsError(exception), emitsDone]),
+          );
+          controller.addError(exception);
+          await controller.close();
+          await Future.wait([a, b]);
+          expect(errors, 2);
+          expect(dones, 2);
+        },
+      );
+
+      test(
+          'per-subscription transformer notifies pause/resume and keeps inputs active',
+          () async {
+        final controller = StreamController<int>.broadcast(sync: true);
+        var pauses = 0;
+        var resumes = 0;
+        final effects = <int>[];
+        final aValues = <int>[];
+        final bValues = <int>[];
+        final stream = controller.stream.transform(
+          DoStreamTransformer<int>(
+            execution: perSubscription,
+            onData: effects.add,
+            onPause: () => pauses++,
+            onResume: () => resumes++,
+          ),
+        );
+        final a = stream.listen(aValues.add);
+        final b = stream.listen(bValues.add);
+
+        a.pause();
+        await pumpEventQueue();
+        expect(pauses, 1);
+        controller.add(1);
+        await pumpEventQueue();
+        expect(effects, [1, 1]);
+        expect(aValues, isEmpty);
+        expect(bValues, [1]);
+
+        a.resume();
+        await pumpEventQueue();
+        expect(resumes, 1);
+        expect(aValues, [1]);
+        expect(bValues, [1]);
+
+        await a.cancel();
+        await b.cancel();
+        await controller.close();
+      });
+
+      test(
+        'per-subscription doOnPause extension forwards the execution mode',
+        () async {
+          final controller = StreamController<int>.broadcast();
+          var pauses = 0;
+          final a = controller.stream
+              .doOnPause(() => pauses++, execution: perSubscription)
+              .listen(null);
+          a.pause();
+          await pumpEventQueue();
+          expect(pauses, 1);
+          await a.cancel();
+          await controller.close();
+        },
+      );
+
+      test(
+        'per-subscription doOnResume extension forwards the execution mode',
+        () async {
+          final controller = StreamController<int>.broadcast();
+          var resumes = 0;
+          final a = controller.stream
+              .doOnResume(() => resumes++, execution: perSubscription)
+              .listen(null);
+          a.pause();
+          await pumpEventQueue();
+          a.resume();
+          await pumpEventQueue();
+          expect(resumes, 1);
+          await a.cancel();
+          await controller.close();
+        },
+      );
+
+      test(
+        'non-broadcast input remains single-subscription in either mode',
+        () async {
+          for (final execution in DoStreamExecution.values) {
+            final stream = Stream.fromIterable([1, 2])
+                .doOnData((_) {}, execution: execution);
+            expect(stream.isBroadcast, isFalse);
+            expect(await stream.toList(), [1, 2]);
+            expect(() => stream.listen(null), throwsStateError);
+          }
+        },
+      );
+    });
+
     test('doOnData nullable', () {
       nullableTest<String?>(
         (s) => s.doOnData((d) {}),

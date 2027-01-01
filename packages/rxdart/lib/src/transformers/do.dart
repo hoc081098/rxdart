@@ -101,7 +101,32 @@ class _DoStreamSink<S> extends ForwardingSink<S, S> {
   }
 }
 
-/// Invokes the given callback at the corresponding point the the stream
+/// Determines whether a doOn* operator shares or owns its execution per
+/// subscription when applied to a broadcast stream.
+///
+/// For a non-broadcast source, both modes use a single-subscription stream.
+enum DoStreamExecution {
+  /// Preserve the historical behavior: share one upstream subscription
+  /// among downstream listeners. Callbacks run once per upstream event,
+  /// onListen runs when the first listener subscribes, and onCancel runs
+  /// when the last listener leaves.
+  ///
+  /// Pause and resume callbacks are not supported for shared broadcast
+  /// streams. Late listeners may not receive values that the source normally
+  /// replays per subscription (for example, a BehaviorSubject or ReplaySubject).
+  shared,
+
+  /// Subscribe to the source separately for each downstream listener.
+  /// Callbacks run for each subscription, including source replay and
+  /// subscription-specific pause and resume notifications.
+  ///
+  /// Pausing a downstream broadcast subscription buffers its output without
+  /// pausing the operator's inputs. Data callbacks can therefore run while
+  /// that subscription is paused.
+  perSubscription,
+}
+
+/// Invokes the given callback at the corresponding point the stream
 /// lifecycle. For example, if you pass in an onDone callback, it will
 /// be invoked when the stream finishes emitting items.
 ///
@@ -124,6 +149,12 @@ class _DoStreamSink<S> extends ForwardingSink<S, S> {
 /// error that was emitted. In the case of onDone, no data is emitted as part
 /// of the [StreamNotification].
 ///
+/// On broadcast streams, [execution] controls whether callbacks and the
+/// upstream subscription are shared or created per listener. The default is
+/// [DoStreamExecution.shared] for backward compatibility. To preserve
+/// per-subscription source behavior such as replay, select
+/// [DoStreamExecution.perSubscription].
+///
 /// If no callbacks are passed in, a runtime error will be thrown in dev mode
 /// in order to 'fail fast' and alert the developer that the transformer should
 /// be used or safely removed.
@@ -137,7 +168,8 @@ class _DoStreamSink<S> extends ForwardingSink<S, S> {
 ///           onDone: () => print('Done')))
 ///         .listen(null); // Prints: 1, 'Done'
 class DoStreamTransformer<S> extends StreamTransformerBase<S, S> {
-  /// fires when all subscriptions have cancelled.
+  /// Fires when the last shared subscription or each individual subscription
+  /// is cancelled, depending on [execution].
   final FutureOr<void> Function()? onCancel;
 
   /// fires when data is emitted
@@ -161,17 +193,22 @@ class DoStreamTransformer<S> extends StreamTransformerBase<S, S> {
   /// fires when the subscription resumes
   final void Function()? onResume;
 
+  /// The execution mode for broadcast sources.
+  final DoStreamExecution execution;
+
   /// Constructs a [StreamTransformer] which will trigger any of the provided
   /// handlers as they occur.
-  DoStreamTransformer(
-      {this.onCancel,
-      this.onData,
-      this.onDone,
-      this.onEach,
-      this.onError,
-      this.onListen,
-      this.onPause,
-      this.onResume}) {
+  DoStreamTransformer({
+    this.onCancel,
+    this.onData,
+    this.onDone,
+    this.onEach,
+    this.onError,
+    this.onListen,
+    this.onPause,
+    this.onResume,
+    this.execution = DoStreamExecution.shared,
+  }) {
     if (onCancel == null &&
         onData == null &&
         onDone == null &&
@@ -197,12 +234,17 @@ class DoStreamTransformer<S> extends StreamTransformerBase<S, S> {
           onPause,
           onResume,
         ),
-        true,
+        execution == DoStreamExecution.shared,
       );
 }
 
 /// Extends the Stream class with the ability to execute a callback function
 /// at different points in the Stream's lifecycle.
+///
+/// On broadcast streams, these operators share execution by default. Pass
+/// `execution: DoStreamExecution.perSubscription` to subscribe upstream and
+/// invoke callbacks independently for each listener. See [DoStreamExecution]
+/// for lifecycle and replay semantics.
 extension DoExtensions<T> on Stream<T> {
   /// Invokes the given callback function when the stream subscription is
   /// cancelled. Often called doOnUnsubscribe or doOnDispose in other
@@ -215,8 +257,14 @@ extension DoExtensions<T> on Stream<T> {
   ///       .listen(null);
   ///
   ///     subscription.cancel(); // prints 'hi'
-  Stream<T> doOnCancel(FutureOr<void> Function() onCancel) =>
-      DoStreamTransformer<T>(onCancel: onCancel).bind(this);
+  Stream<T> doOnCancel(
+    FutureOr<void> Function() onCancel, {
+    DoStreamExecution execution = DoStreamExecution.shared,
+  }) =>
+      DoStreamTransformer<T>(
+        onCancel: onCancel,
+        execution: execution,
+      ).bind(this);
 
   /// Invokes the given callback function when the stream emits an item. In
   /// other implementations, this is called doOnNext.
@@ -226,8 +274,11 @@ extension DoExtensions<T> on Stream<T> {
   ///     Stream.fromIterable([1, 2, 3])
   ///       .doOnData(print)
   ///       .listen(null); // prints 1, 2, 3
-  Stream<T> doOnData(void Function(T event) onData) =>
-      DoStreamTransformer<T>(onData: onData).bind(this);
+  Stream<T> doOnData(
+    void Function(T event) onData, {
+    DoStreamExecution execution = DoStreamExecution.shared,
+  }) =>
+      DoStreamTransformer<T>(onData: onData, execution: execution).bind(this);
 
   /// Invokes the given callback function when the stream finishes emitting
   /// items. In other implementations, this is called doOnComplete(d).
@@ -237,8 +288,11 @@ extension DoExtensions<T> on Stream<T> {
   ///     Stream.fromIterable([1, 2, 3])
   ///       .doOnDone(() => print('all set'))
   ///       .listen(null); // prints 'all set'
-  Stream<T> doOnDone(void Function() onDone) =>
-      DoStreamTransformer<T>(onDone: onDone).bind(this);
+  Stream<T> doOnDone(
+    void Function() onDone, {
+    DoStreamExecution execution = DoStreamExecution.shared,
+  }) =>
+      DoStreamTransformer<T>(onDone: onDone, execution: execution).bind(this);
 
   /// Invokes the given callback function when the stream emits data, emits
   /// an error, or emits done. The callback receives a [StreamNotification] object.
@@ -253,8 +307,10 @@ extension DoExtensions<T> on Stream<T> {
   ///       .doOnEach(print)
   ///       .listen(null); // Prints DataNotification{value: 1}, DoneNotification{}
   Stream<T> doOnEach(
-          void Function(StreamNotification<T> notification) onEach) =>
-      DoStreamTransformer<T>(onEach: onEach).bind(this);
+    void Function(StreamNotification<T> notification) onEach, {
+    DoStreamExecution execution = DoStreamExecution.shared,
+  }) =>
+      DoStreamTransformer<T>(onEach: onEach, execution: execution).bind(this);
 
   /// Invokes the given callback function when the stream emits an error.
   ///
@@ -263,8 +319,11 @@ extension DoExtensions<T> on Stream<T> {
   ///     Stream.error(Exception())
   ///       .doOnError((error, stacktrace) => print('oh no'))
   ///       .listen(null); // prints 'Oh no'
-  Stream<T> doOnError(void Function(Object, StackTrace) onError) =>
-      DoStreamTransformer<T>(onError: onError).bind(this);
+  Stream<T> doOnError(
+    void Function(Object, StackTrace) onError, {
+    DoStreamExecution execution = DoStreamExecution.shared,
+  }) =>
+      DoStreamTransformer<T>(onError: onError, execution: execution).bind(this);
 
   /// Invokes the given callback function when the stream is first listened to.
   ///
@@ -273,8 +332,14 @@ extension DoExtensions<T> on Stream<T> {
   ///     Stream.fromIterable([1])
   ///       .doOnListen(() => print('Is someone there?'))
   ///       .listen(null); // prints 'Is someone there?'
-  Stream<T> doOnListen(void Function() onListen) =>
-      DoStreamTransformer<T>(onListen: onListen).bind(this);
+  Stream<T> doOnListen(
+    void Function() onListen, {
+    DoStreamExecution execution = DoStreamExecution.shared,
+  }) =>
+      DoStreamTransformer<T>(
+        onListen: onListen,
+        execution: execution,
+      ).bind(this);
 
   /// Invokes the given callback function when the stream subscription is
   /// paused.
@@ -286,8 +351,11 @@ extension DoExtensions<T> on Stream<T> {
   ///       .listen(null);
   ///
   ///     subscription.pause(); // prints 'Gimme a minute please'
-  Stream<T> doOnPause(void Function() onPause) =>
-      DoStreamTransformer<T>(onPause: onPause).bind(this);
+  Stream<T> doOnPause(
+    void Function() onPause, {
+    DoStreamExecution execution = DoStreamExecution.shared,
+  }) =>
+      DoStreamTransformer<T>(onPause: onPause, execution: execution).bind(this);
 
   /// Invokes the given callback function when the stream subscription
   /// resumes receiving items.
@@ -300,6 +368,12 @@ extension DoExtensions<T> on Stream<T> {
   ///
   ///     subscription.pause();
   ///     subscription.resume(); 'Let's do this!'
-  Stream<T> doOnResume(void Function() onResume) =>
-      DoStreamTransformer<T>(onResume: onResume).bind(this);
+  Stream<T> doOnResume(
+    void Function() onResume, {
+    DoStreamExecution execution = DoStreamExecution.shared,
+  }) =>
+      DoStreamTransformer<T>(
+        onResume: onResume,
+        execution: execution,
+      ).bind(this);
 }

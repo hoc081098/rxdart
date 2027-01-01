@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+* Add optional `DoStreamExecution.perSubscription` to `DoStreamTransformer`
+  and all `doOn*` extensions to retain per-listener replay and lifecycle
+  callbacks on broadcast streams. Shared execution remains the default.
+
 ## [0.28.0] (2024-06-14)
 
 ### New
